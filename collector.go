@@ -17,6 +17,7 @@ package main
 import (
 	"net"
 	"strconv"
+	"sync"
 
 	probing "github.com/prometheus-community/pro-bing"
 	"github.com/prometheus/client_golang/prometheus"
@@ -150,26 +151,51 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 	pingResponseTTL.Reset()
 	pingSendErrors.Reset()
 	for _, pr := range probes {
-		// Init all metrics to 0s.
-		vals := s.buildLabelValues(&pr, "")
-		pingResponseDuplicates.WithLabelValues(vals...)
-		pingResponseSeconds.WithLabelValues(vals...)
-		pingResponseTTL.WithLabelValues(vals...)
-		pingSendErrors.WithLabelValues(vals...)
-
 		p := pr
+
+		// Cache the metric children for each reply IP so the per-packet
+		// callbacks do not rebuild label values (a map plus a slice) and
+		// re-hash them through WithLabelValues on every echo reply. The
+		// reply IP is normally the target IP, but anycast/broadcast
+		// targets can reply from other addresses, hence keying by IP.
+		type probeMetrics struct {
+			response   prometheus.Observer
+			ttl        prometheus.Gauge
+			duplicates prometheus.Counter
+			sendErrors prometheus.Counter
+		}
+		var mu sync.Mutex
+		cache := make(map[string]*probeMetrics)
+		metricsFor := func(ip string) *probeMetrics {
+			mu.Lock()
+			defer mu.Unlock()
+			if m, ok := cache[ip]; ok {
+				return m
+			}
+			vals := s.buildLabelValues(&p, ip)
+			m := &probeMetrics{
+				response:   pingResponseSeconds.WithLabelValues(vals...),
+				ttl:        pingResponseTTL.WithLabelValues(vals...),
+				duplicates: pingResponseDuplicates.WithLabelValues(vals...),
+				sendErrors: pingSendErrors.WithLabelValues(vals...),
+			}
+			cache[ip] = m
+			return m
+		}
+
+		// Init all metrics to 0s.
+		metricsFor(p.pinger.IPAddr().String())
 
 		// Setup handler functions.
 		p.pinger.OnRecv = func(pkt *probing.Packet) {
-			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
-			pingResponseSeconds.WithLabelValues(vals...).Observe(pkt.Rtt.Seconds())
-			pingResponseTTL.WithLabelValues(vals...).Set(float64(pkt.TTL))
+			m := metricsFor(pkt.IPAddr.String())
+			m.response.Observe(pkt.Rtt.Seconds())
+			m.ttl.Set(float64(pkt.TTL))
 			logger.Debug("Echo reply", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL)
 		}
 		p.pinger.OnDuplicateRecv = func(pkt *probing.Packet) {
-			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
-			pingResponseDuplicates.WithLabelValues(vals...).Inc()
+			metricsFor(pkt.IPAddr.String()).duplicates.Inc()
 			logger.Debug("Echo reply (DUP!)", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL)
 		}
@@ -191,8 +217,7 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 			logger.Debug("Error receiving packet", "error", err)
 		}
 		p.pinger.OnSendError = func(pkt *probing.Packet, err error) {
-			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
-			pingSendErrors.WithLabelValues(vals...).Inc()
+			metricsFor(pkt.IPAddr.String()).sendErrors.Inc()
 			logger.Debug("Error sending packet", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL, "error", err)
 		}
