@@ -326,9 +326,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	smokePingers.start()
-	smokepingCollector = NewSmokepingCollector(smokePingers.started, labelNames, *pingResponseSeconds)
+	// Install the pinger callbacks before starting the pingers, so the
+	// first replies are recorded and the callbacks are not written while
+	// the pingers' goroutines read them.
+	smokepingCollector = NewSmokepingCollector(smokePingers.prepared, labelNames, *pingResponseSeconds)
 	prometheus.MustRegister(smokepingCollector)
+	smokePingers.start()
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -373,12 +376,13 @@ func main() {
 				continue
 			}
 
-			smokePingers.start()
-
-			// Recreate collector to reflect any label set changes
+			// Recreate collector to reflect any label set changes. As at
+			// startup, install the callbacks before the new pingers start.
 			prometheus.Unregister(smokepingCollector)
-			smokepingCollector = NewSmokepingCollector(smokePingers.started, newLabelNames, *pingResponseSeconds)
+			smokepingCollector = NewSmokepingCollector(smokePingers.prepared, newLabelNames, *pingResponseSeconds)
 			prometheus.MustRegister(smokepingCollector)
+
+			smokePingers.start()
 
 			logger.Info("Reloaded config file")
 			successCallback()
