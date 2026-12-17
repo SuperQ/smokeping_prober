@@ -47,7 +47,8 @@ import (
 
 var (
 	// Generated with: prometheus.ExponentialBuckets(0.00005, 2, 20)
-	defaultBuckets = "5e-05,0.0001,0.0002,0.0004,0.0008,0.0016,0.0032,0.0064,0.0128,0.0256,0.0512,0.1024,0.2048,0.4096,0.8192,1.6384,3.2768,6.5536,13.1072,26.2144"
+	//defaultBuckets = "5e-05,0.0001,0.0002,0.0004,0.0008,0.0016,0.0032,0.0064,0.0128,0.0256,0.0512,0.1024,0.2048,0.4096,0.8192,1.6384,3.2768,6.5536,13.1072,26.2144"
+	defaultBuckets = "0.01,0.02,0.03,0.04,0.05,0.075,0.1,0.15,0.2,0.25,0.3,0.4,0.5,0.75,1.0,1.5"
 
 	logger *slog.Logger
 
@@ -162,29 +163,6 @@ func (s *smokePingers) stop() error {
 func (s *smokePingers) prepare(hosts *[]string, interval *time.Duration, privileged *bool, sizeBytes *int, tosField *uint8) error {
 	probes := make([]probe, 0, len(*hosts))
 	var pinger *probing.Pinger
-	var host string
-	for _, host = range *hosts {
-		pinger = probing.New(host)
-
-		err := pinger.Resolve()
-		if err != nil {
-			return fmt.Errorf("failed to resolve pinger: %v", err)
-		}
-
-		logger.Info("Pinger resolved", "host", host, "ip_addr", pinger.IPAddr())
-
-		pinger.Interval = *interval
-		pinger.RecordRtts = false
-		pinger.RecordTTLs = false
-		pinger.SetPrivileged(*privileged)
-		pinger.Size = *sizeBytes
-		pinger.SetTrafficClass(*tosField)
-
-		probes = append(probes, probe{
-			pinger: pinger,
-			labels: map[string]string{},
-		})
-	}
 
 	maxInterval := *interval
 	sc.Lock()
@@ -197,9 +175,10 @@ func (s *smokePingers) prepare(hosts *[]string, interval *time.Duration, privile
 		if targetGroup.Interval > maxInterval {
 			maxInterval = targetGroup.Interval
 		}
-		for _, host = range targetGroup.Hosts {
-			pinger = probing.New(host)
+		for _, h := range targetGroup.Hosts {
+			pinger = probing.New(h.Host)
 			pinger.Interval = targetGroup.Interval
+			if h.Interval != 0 { pinger.Interval = h.Interval }
 			pinger.RecordRtts = false
 			pinger.RecordTTLs = false
 			pinger.SetNetwork(targetGroup.Network)
@@ -209,13 +188,21 @@ func (s *smokePingers) prepare(hosts *[]string, interval *time.Duration, privile
 			if targetGroup.Protocol == "icmp" {
 				pinger.SetPrivileged(true)
 			}
+
+			// Merge labels
+			labels := make(map[string]string)
+			for k, v := range targetGroup.Labels { labels[k] = v }
+			for k, v := range h.Labels { labels[k] = v }
+
+			fmt.Printf("Host: %s, Interval: %s, Labels: %s\n", h.Host, pinger.Interval, labels)
+
 			err := pinger.Resolve()
 			if err != nil {
 				return fmt.Errorf("failed to resolve pinger: %v", err)
 			}
 			probes = append(probes, probe{
 				pinger: pinger,
-				labels: targetGroup.Labels,
+				labels: labels,
 			})
 		}
 	}

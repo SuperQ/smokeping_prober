@@ -84,14 +84,27 @@ func (sc *SafeConfig) ReloadConfig(confFile string) (err error) {
 	sc.C = c
 	sc.Unlock()
 
+	out, err := yaml.Marshal(c)
+	if err != nil {
+		return fmt.Errorf("error dumping config: %w", err)
+	}
+
+	fmt.Println(string(out))
+
 	return nil
+}
+
+type Host struct {
+	Host     string            `yaml:"host,omitempty"`
+	Interval time.Duration     `yaml:"interval,omitempty"`
+	Labels   map[string]string `yaml:"labels,omitempty"`
 }
 
 // TargetGroup supports both the original list of hosts and the new single host format.
 // If `host` is set, it is folded into `hosts`.
 type TargetGroup struct {
-	Hosts    []string          `yaml:"hosts"`
-	Host     string            `yaml:"host,omitempty"`
+	Name     string            `yaml:"name"`
+	Hosts    []Host            `yaml:"hosts"`
 	Interval time.Duration     `yaml:"interval,omitempty"`
 	Network  string            `yaml:"network,omitempty"`
 	Protocol string            `yaml:"protocol,omitempty"`
@@ -115,8 +128,8 @@ func (s *TargetGroup) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		return err
 	}
 	// Fold single host into hosts list for backwards compatibility
-	if s.Host != "" && len(s.Hosts) == 0 {
-		s.Hosts = []string{s.Host}
-	}
+	//if s.Host != "" && len(s.Hosts) == 0 {
+	//	s.Hosts = []string{s.Host}
+	//}
 	return nil
 }
