@@ -1,117 +1,141 @@
-# smokeping_prober
+# smokeping_prober (fork): median-relative latency
 
-[![Build Status](https://github.com/SuperQ/smokeping_prober/actions/workflows/ci.yml/badge.svg)](https://github.com/SuperQ/smokeping_prober/actions/workflows/ci.yml)
-[![Docker Repository on Quay](https://quay.io/repository/superq/smokeping-prober/status "Docker Repository on Quay")](https://quay.io/repository/superq/smokeping-prober)
+Fork of [SuperQ/smokeping_prober](https://github.com/SuperQ/smokeping_prober)
+based on commit `234d0bf`. Everything upstream does still works; this fork adds:
 
-Prometheus style "smokeping" prober.
+- a per-host **streaming median** of RTT;
+- a **ratio histogram** of RTT / median, so paths with very different base
+  latency can be compared on one scale;
+- a reworked **config format** with per-host overrides and label merging.
 
-![Example Graph](example-graph.png)
+## Why
 
-## Overview
+A plain RTT histogram with absolute buckets is coarse for short, stable paths:
+a 47 ms path with +-0.5 ms jitter lands entirely in one 40-50 ms bucket.
+This fork splits the signal in two, like AC/DC coupling on an oscilloscope:
 
-This prober sends a series of ICMP (or UDP) pings to a target and records the responses in Prometheus histogram metrics.
+- **median** (slow, "DC"): route changes, peak-hour drift, slow degradation;
+- **ratio histogram** (fast, "AC"): jitter, queueing, spikes, relative to the
+  path's own baseline.
 
-```
-usage: smokeping_prober [<flags>] [<hosts>...]
-
-Flags:
-  -h, --help                     Show context-sensitive help (also try --help-long and --help-man).
-      --config.file=CONFIG.FILE  Optional smokeping_prober configuration yaml file.
-      --web.telemetry-path="/metrics"
-                                 Path under which to expose metrics.
-      --web.systemd-socket       Use systemd socket activation listeners instead of port listeners (Linux only).
-      --web.listen-address=:9374 ...
-                                 Addresses on which to expose metrics and web interface. Repeatable for multiple
-                                 addresses.
-      --web.config.file=""       [EXPERIMENTAL] Path to configuration file that can enable TLS or authentication.
-      --buckets="5e-05,0.0001,0.0002,0.0004,0.0008,0.0016,0.0032,0.0064,0.0128,0.0256,0.0512,0.1024,0.2048,0.4096,0.8192,1.6384,3.2768,6.5536,13.1072,26.2144"
-                                 A comma delimited list of buckets to use
-  -i, --ping.interval=1s         Ping interval duration
-      --privileged               Run in privileged ICMP mode
-  -s, --ping.size=56             Ping packet size in bytes
-      --log.level=info           Only log messages with the given severity or above. One of: [debug, info, warn,
-                                 error]
-      --log.format=logfmt        Output format of log messages. One of: [logfmt, json]
-      --version                  Show application version.
-
-Args:
-  [<hosts>]  List of hosts to ping
-```
+Absolute values can be recovered per path as `median * ratio`.
 
 ## Configuration
 
-The prober can take a list of targets and parameters from the command line or from a yaml config file.
-
-Example config:
-
 ```yaml
----
 targets:
-- hosts:
-  - host1
-  - host2
-  interval: 1s # Duration, Default 1s.
-  network: ip # One of ip, ip4, ip6. Default: ip (automatic IPv4/IPv6)
-  protocol: icmp # One of icmp, udp. Default: icmp (Requires privileged operation)
-  size: 56 # Packet data size in bytes. Default 56 (Range: 24 - 65535)
-  source: 127.0.1.1 # Souce IP address to use. Default: None (automatic selection)
+  - name: uplinks
+    interval: 1s
+    median_horizon: 5m
+    median_warmup: 30s
+    labels:
+      region: Europe
+      src: Bucharest
+    hosts:
+      - host: 185.45.247.229
+        labels:
+          isp: Wnet
+          city: Warsaw
+      - host: 89.250.195.77
+        interval: 500ms
+        tos: 0
+        labels:
+          isp: Starnet
+          city: Warsaw
 ```
 
-In each host group the `interval`, `network`, and `protocol` are optional.
+Every probe parameter can be set on the group and overridden on a host.
+Resolution order: built-in default -> group -> host.
 
-The interval Duration is in [Go time.ParseDuration()](https://golang.org/pkg/time/#ParseDuration) syntax.
+| key              | default | notes                                          |
+|------------------|---------|------------------------------------------------|
+| `interval`       | `1s`    | ping interval                                  |
+| `network`        | `ip`    | `ip`, `ip4`, `ip6`                             |
+| `protocol`       | `icmp`  | `icmp` (privileged) or `udp`                   |
+| `size`           | `56`    | 24..65535 bytes                                |
+| `source`         | (auto)  | source address                                 |
+| `tos`            | `0`     | an explicit `0` on a host overrides the group  |
+| `median_horizon` | `5m`    | time for the median to follow a 2x RTT change; must be >= 10 intervals |
+| `median_warmup`  | `30s`   | exact-median phase after start/reload (min 5 samples) |
+| `labels`         | -       | merged key by key, host value wins on conflict |
 
-The config is read on startup, and can be reloaded with the SIGHUP signal, or with an HTTP POST to the URI path `/-/reload`.
+Label names are collected from all resolved hosts, so a label set only on a
+host is exported too (other hosts get it with an empty value).
 
-## Building and running
+The config is parsed in **strict mode**: unknown keys are errors. A config that
+fails parsing or validation is rejected on reload and the previous config keeps
+running (`smokeping_prober_config_last_reload_successful` = 0); at startup the
+prober exits. When adding new keys, roll out the binary before the config.
 
-Requires Go >= 1.22
+Hosts on the command line are no longer used; use the config file.
 
-```console
-go install github.com/SuperQ/smokeping_prober@latest
-sudo setcap cap_net_raw=+ep ${GOPATH}/bin/smokeping_prober
-```
+## Median estimator
 
-On multi-cpu systems it is typically more efficient to limit the prober to one CPU in order to
-reduce the number of cross-cpu context switches and packet copies from the kernel to the prober.
-This can be done with the `GOMAXPROCS` environment variable, or by using container (cgroup) limits.
-
-```console
-export GOMAXPROCS=1
-./smokeping_prober <targets>
-```
-
-## Docker
-
-```bash
-docker run \
-  -p 9374:9374 \
-  --privileged \
-  --env GOMAXPROCS=1 \
-  quay.io/superq/smokeping-prober:latest \
-  some-ping-target.example.com
-```
+- **Warm-up:** the first `median_warmup / interval` replies are kept and the
+  median is their exact median (upper middle for an even count).
+- **Streaming:** no samples are stored. Each reply moves the estimate up or
+  down by a fixed factor `exp(ln2 * interval / horizon)` (about 0.23% per
+  sample at 1s / 5m). Only the sign of the deviation matters, so a single
+  outlier moves it by one step.
+- Lost packets do not affect the median. On reload the state is reset and
+  warm-up starts again.
+- After a fast drop in RTT (route change to a shorter path, end of congestion)
+  the median lags, so the ratio histogram fills its lower buckets (< 1.0)
+  until the median catches up. This is expected.
 
 ## Metrics
 
- Metric Name                            | Type       | Description
-----------------------------------------|------------|-------------------------------------------
- smokeping\_requests\_total             | Counter    | Counter of pings sent.
- smokeping\_response\_duration\_seconds | Histogram  | Ping response duration.
- smokeping\_response\_ttl               | Gauge      | The last response Time To Live (TTL).
- smokeping\_response\_duplicates\_total | Counter    | The number of duplicated response packets.
- smokeping\_receive\_errors\_total      | Counter    | The number of errors when Pinger attempts to receive packets.
- smokeping\_send\_errors\_total         | Counter    | The number of errors when Pinger attempts to send packets.
+New:
 
-### TLS and basic authentication
+| metric | type | meaning |
+|--------|------|---------|
+| `smokeping_response_median_seconds` | gauge | current median; appears with the first reply (shown during warm-up too) |
+| `smokeping_response_ratio` | histogram | RTT / median before the sample; written only after warm-up |
 
-The Smokeping Prober supports TLS and basic authentication.
+Unchanged: `smokeping_response_duration_seconds`, `smokeping_requests_total`,
+TTL, duplicates, errors. Use the RTT histogram for packet loss
+(`requests_total - response_duration_seconds_count`), not the ratio histogram:
+its count is smaller by the warm-up samples.
 
-To use TLS and/or basic authentication, you need to pass a configuration file
-using the `--web.config.file` parameter. The format of the file is described
-[in the exporter-toolkit repository](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md).
+Flags:
 
+- `--ratio-buckets` (default
+  `0.5,0.7,0.8,0.9,0.95,0.97,0.98,0.99,1.0,1.01,1.02,1.03,1.05,1.1,1.2,1.3,1.5,2,3,5`)
+- `--buckets` default changed to
+  `0.01,0.02,0.03,0.04,0.05,0.075,0.1,0.15,0.2,0.25,0.3,0.4,0.5,0.75,1.0,1.5`
 
-### Health check
+## PromQL examples
 
-A health check can be requested in the URI path `/-/healthy`.
+```promql
+# p99 deviation from the median, per path
+histogram_quantile(0.99,
+  sum by (name, le) (rate(smokeping_response_ratio_bucket[5m])))
+
+# same in seconds (approximate, per path only)
+histogram_quantile(0.99,
+  sum by (name, le) (rate(smokeping_response_ratio_bucket[5m])))
+  * on (name) smokeping_response_median_seconds
+
+# share of replies more than 1.5x above the median
+1 - sum by (name) (rate(smokeping_response_ratio_bucket{le="1.5"}[5m]))
+  / sum by (name) (rate(smokeping_response_ratio_count[5m]))
+
+# slow drift: median now vs a day ago
+smokeping_response_median_seconds
+  / smokeping_response_median_seconds offset 1d
+```
+
+The median is a gauge: use it directly or with `delta()`/`deriv()`, never
+with `rate()`/`increase()`.
+
+## Code layout
+
+| file | what |
+|------|------|
+| `median.go` | `medianEstimator`, stdlib only |
+| `collector.go` | `medianTracker` interface, new metrics, `observeMedian()` in `OnRecv` |
+| `config/config.go` | `ProbeSettings`, resolution, validation, strict parsing |
+| `main.go` | `prepare()` builds pingers and estimators from resolved probes |
+
+Tests: `go test -race ./...` (`median_test.go`, `collector_test.go`,
+`config/config_test.go`).
