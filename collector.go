@@ -32,10 +32,26 @@ var (
 	pingResponseDuplicates *prometheus.CounterVec
 	pingRecvErrors         prometheus.Counter
 	pingSendErrors         *prometheus.CounterVec
+	pingResponseMedian     *prometheus.GaugeVec
+	pingResponseRatio      *prometheus.HistogramVec
 )
 
+// medianTracker is what the collector needs from a per-probe median
+// estimator. The real implementation will live in median.go; tests use
+// a fake. Any type with these three methods satisfies the interface,
+// no explicit "implements" declaration is needed in Go.
+type medianTracker interface {
+	// Median returns the current estimate in seconds and false if
+	// there has been no sample yet.
+	Median() (float64, bool)
+	// Warm reports whether the warm-up phase is over.
+	Warm() bool
+	// Update feeds one RTT sample in seconds (always > 0).
+	Update(rtt float64)
+}
+
 // initMetrics initializes (or re-initializes) the metric vectors with the provided label set.
-func initMetrics(labelNames []string, buckets []float64, factor float64) *prometheus.HistogramVec {
+func initMetrics(labelNames []string, buckets, ratioBuckets []float64, factor float64) *prometheus.HistogramVec {
 	if pingResponseTTL != nil {
 		prometheus.Unregister(pingResponseTTL)
 	}
@@ -47,6 +63,12 @@ func initMetrics(labelNames []string, buckets []float64, factor float64) *promet
 	}
 	if pingSendErrors != nil {
 		prometheus.Unregister(pingSendErrors)
+	}
+	if pingResponseMedian != nil {
+		prometheus.Unregister(pingResponseMedian)
+	}
+	if pingResponseRatio != nil {
+		prometheus.Unregister(pingResponseRatio)
 	}
 
 	pingResponseTTL = promauto.NewGaugeVec(
@@ -77,6 +99,24 @@ func initMetrics(labelNames []string, buckets []float64, factor float64) *promet
 			Namespace: namespace,
 			Name:      "send_errors_total",
 			Help:      "The number of errors when Pinger attempts to send packets.",
+		},
+		labelNames,
+	)
+	pingResponseMedian = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "response_median_seconds",
+			Help:      "Current streaming estimate of the median response time.",
+		},
+		labelNames,
+	)
+	pingResponseRatio = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace:                   namespace,
+			Name:                        "response_ratio",
+			Help:                        "A histogram of response time divided by the median before the sample.",
+			Buckets:                     ratioBuckets,
+			NativeHistogramBucketFactor: factor,
 		},
 		labelNames,
 	)
@@ -149,6 +189,8 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 	pingResponseSeconds.Reset()
 	pingResponseTTL.Reset()
 	pingSendErrors.Reset()
+	pingResponseMedian.Reset()
+	pingResponseRatio.Reset()
 	for _, pr := range probes {
 		// Init all metrics to 0s.
 		vals := s.buildLabelValues(&pr, "")
@@ -156,14 +198,19 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 		pingResponseSeconds.WithLabelValues(vals...)
 		pingResponseTTL.WithLabelValues(vals...)
 		pingSendErrors.WithLabelValues(vals...)
+		pingResponseRatio.WithLabelValues(vals...)
+		// No pre-init for pingResponseMedian: a 0 median would draw a
+		// false dip on graphs. The series appears with the first reply.
 
 		p := pr
 
 		// Setup handler functions.
 		p.pinger.OnRecv = func(pkt *probing.Packet) {
 			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
-			pingResponseSeconds.WithLabelValues(vals...).Observe(pkt.Rtt.Seconds())
+			rtt := pkt.Rtt.Seconds()
+			pingResponseSeconds.WithLabelValues(vals...).Observe(rtt)
 			pingResponseTTL.WithLabelValues(vals...).Set(float64(pkt.TTL))
+			observeMedian(p.median, vals, rtt)
 			logger.Debug("Echo reply", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL)
 		}
@@ -198,6 +245,25 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 		}
 	}
 	s.probes = &probes
+}
+
+// observeMedian compares the sample with the baseline the estimator had
+// BEFORE this sample, then feeds the sample in and publishes the new
+// median. Called only from the pinger's own goroutine (OnRecv), so the
+// estimator needs no locking; the gauge is atomic inside client_golang.
+func observeMedian(m medianTracker, vals []string, rtt float64) {
+	if m == nil || rtt <= 0 {
+		return
+	}
+	if m.Warm() {
+		if base, ok := m.Median(); ok && base > 0 {
+			pingResponseRatio.WithLabelValues(vals...).Observe(rtt / base)
+		}
+	}
+	m.Update(rtt)
+	if cur, ok := m.Median(); ok {
+		pingResponseMedian.WithLabelValues(vals...).Set(cur)
+	}
 }
 
 func (s *SmokepingCollector) Describe(ch chan<- *prometheus.Desc) {

@@ -49,6 +49,7 @@ var (
 	// Generated with: prometheus.ExponentialBuckets(0.00005, 2, 20)
 	//defaultBuckets = "5e-05,0.0001,0.0002,0.0004,0.0008,0.0016,0.0032,0.0064,0.0128,0.0256,0.0512,0.1024,0.2048,0.4096,0.8192,1.6384,3.2768,6.5536,13.1072,26.2144"
 	defaultBuckets = "0.01,0.02,0.03,0.04,0.05,0.075,0.1,0.15,0.2,0.25,0.3,0.4,0.5,0.75,1.0,1.5"
+	defaultRatioBuckets = "0.5,0.7,0.8,0.9,0.95,0.97,0.98,0.99,1.0,1.01,1.02,1.03,1.05,1.1,1.2,1.3,1.5,2,3,5"
 
 	logger *slog.Logger
 
@@ -92,6 +93,7 @@ func HostList(s kingpin.Settings) (target *[]string) {
 type probe struct {
 	pinger *probing.Pinger
 	labels prometheus.Labels
+	median medianTracker // nil until median.go exists: collector skips it
 }
 
 type smokePingers struct {
@@ -160,55 +162,66 @@ func (s *smokePingers) stop() error {
 	return nil
 }
 
+
+
+
 func (s *smokePingers) prepare(hosts *[]string, interval *time.Duration, privileged *bool, sizeBytes *int, tosField *uint8) error {
-	probes := make([]probe, 0, len(*hosts))
-	var pinger *probing.Pinger
+    sc.RLock()
+    defer sc.RUnlock()
 
-	maxInterval := *interval
-	sc.Lock()
-	defer sc.Unlock()
-	for _, targetGroup := range sc.C.Targets {
-		packetSize := targetGroup.Size
-		if packetSize < 24 || packetSize > 65535 {
-			return fmt.Errorf("packet size must be in the range 24-65535, but found '%d' bytes", packetSize)
-		}
-		if targetGroup.Interval > maxInterval {
-			maxInterval = targetGroup.Interval
-		}
-		for _, h := range targetGroup.Hosts {
-			pinger = probing.New(h.Host)
-			pinger.Interval = targetGroup.Interval
-			if h.Interval != 0 { pinger.Interval = h.Interval }
-			pinger.RecordRtts = false
-			pinger.RecordTTLs = false
-			pinger.SetNetwork(targetGroup.Network)
-			pinger.Size = packetSize
-			pinger.SetTrafficClass(targetGroup.ToS)
-			pinger.Source = targetGroup.Source
-			if targetGroup.Protocol == "icmp" {
-				pinger.SetPrivileged(true)
-			}
-
-			// Merge labels
-			labels := make(map[string]string)
-			for k, v := range targetGroup.Labels { labels[k] = v }
-			for k, v := range h.Labels { labels[k] = v }
-
-			fmt.Printf("Host: %s, Interval: %s, Labels: %s\n", h.Host, pinger.Interval, labels)
-
-			err := pinger.Resolve()
-			if err != nil {
-				return fmt.Errorf("failed to resolve pinger: %v", err)
-			}
-			probes = append(probes, probe{
-				pinger: pinger,
-				labels: labels,
-			})
-		}
+    probes := make([]probe, 0, len(sc.C.Probes))
+    maxInterval := *interval
+    for _, pc := range sc.C.Probes {
+	pinger := probing.New(pc.Host)
+	pinger.Interval = pc.Interval
+	pinger.RecordRtts = false
+	pinger.RecordTTLs = false
+	pinger.SetNetwork(pc.Network)
+	pinger.Size = pc.Size
+	pinger.SetTrafficClass(pc.ToS)
+	pinger.Source = pc.Source
+	if pc.Protocol == "icmp" {
+	    pinger.SetPrivileged(true)
 	}
-	s.prepared = probes
-	s.maxInterval = maxInterval
-	return nil
+	if err := pinger.Resolve(); err != nil {
+	    return fmt.Errorf("failed to resolve pinger for %s: %v", pc.Host, err)
+	}
+	logger.Info("Pinger resolved", "host", pc.Host, "ip_addr", pinger.IPAddr(),
+	    "interval", pc.Interval, "labels", pc.Labels)
+
+	if pc.Interval > maxInterval {
+	    maxInterval = pc.Interval
+	}
+	probes = append(probes, probe{
+	    pinger: pinger,
+	    labels: pc.Labels,
+	    median: newMedianEstimator(pc.Interval, pc.MedianHorizon, pc.MedianWarmup),
+	})
+    }
+    s.prepared = probes
+    s.maxInterval = maxInterval
+    return nil
+}
+
+func buildLabelNamesFromConfig() []string {
+    base := []string{"ip", "host", "source", "tos"}
+    m := map[string]struct{}{}
+    sc.RLock()
+    defer sc.RUnlock()
+    for _, p := range sc.C.Probes {
+	for k := range p.Labels {
+	    if k == "ip" || k == "host" || k == "source" || k == "tos" {
+		continue
+	    }
+	    m[k] = struct{}{}
+	}
+    }
+    extras := make([]string, 0, len(m))
+    for k := range m {
+	extras = append(extras, k)
+    }
+    slices.Sort(extras)
+    return append(base, extras...)
 }
 
 func parseBuckets(buckets string) ([]float64, error) {
@@ -228,40 +241,20 @@ func init() {
 	prometheus.MustRegister(versioncollector.NewCollector("smokeping_prober"))
 }
 
-func buildLabelNamesFromConfig() []string {
-	base := []string{"ip", "host", "source", "tos"}
-	m := map[string]struct{}{}
-	sc.RLock()
-	defer sc.RUnlock()
-	for _, tg := range sc.C.Targets {
-		for k := range tg.Labels {
-			if k == "ip" || k == "host" || k == "source" || k == "tos" {
-				continue
-			}
-			m[k] = struct{}{}
-		}
-	}
-	extras := make([]string, 0, len(m))
-	for k := range m {
-		extras = append(extras, k)
-	}
-	slices.Sort(extras)
-	return append(base, extras...)
-}
-
 func main() {
 	var (
-		configFile  = kingpin.Flag("config.file", "Optional smokeping_prober configuration yaml file.").String()
-		metricsPath = kingpin.Flag("web.telemetry-path", "Path under which to expose metrics.").Default("/metrics").String()
-		webConfig   = kingpinflag.AddFlags(kingpin.CommandLine, ":9374")
+		configFile   = kingpin.Flag("config.file", "Optional smokeping_prober configuration yaml file.").String()
+		metricsPath  = kingpin.Flag("web.telemetry-path", "Path under which to expose metrics.").Default("/metrics").String()
+		webConfig    = kingpinflag.AddFlags(kingpin.CommandLine, ":9374")
 
-		buckets    = kingpin.Flag("buckets", "A comma delimited list of buckets to use").Default(defaultBuckets).String()
-		factor     = kingpin.Flag("native-histogram-factor", "The scaling factor for native histogram buckets").Hidden().Default("1.05").Float()
-		interval   = kingpin.Flag("ping.interval", "Ping interval duration").Short('i').Default("1s").Duration()
-		privileged = kingpin.Flag("privileged", "Run in privileged ICMP mode").Default("true").Bool()
-		sizeBytes  = kingpin.Flag("ping.size", "Ping packet size in bytes").Short('s').Default("56").Int()
-		tosField   = kingpin.Flag("ping.tos", "Ping packet ToS field").Short('O').Default("0x00").Uint8()
-		hosts      = HostList(kingpin.Arg("hosts", "List of hosts to ping"))
+		buckets      = kingpin.Flag("buckets", "A comma delimited list of buckets to use").Default(defaultBuckets).String()
+		ratioBuckets = kingpin.Flag("ratio-buckets", "A comma delimited list of buckets for the RTT/median ratio histogram").Default(defaultRatioBuckets).String()
+		factor       = kingpin.Flag("native-histogram-factor", "The scaling factor for native histogram buckets").Hidden().Default("1.05").Float()
+		interval     = kingpin.Flag("ping.interval", "Ping interval duration").Short('i').Default("1s").Duration()
+		privileged   = kingpin.Flag("privileged", "Run in privileged ICMP mode").Default("true").Bool()
+		sizeBytes    = kingpin.Flag("ping.size", "Ping packet size in bytes").Short('s').Default("56").Int()
+		tosField     = kingpin.Flag("ping.tos", "Ping packet ToS field").Short('O').Default("0x00").Uint8()
+		hosts        = HostList(kingpin.Arg("hosts", "List of hosts to ping"))
 	)
 
 	var smokePingers smokePingers
@@ -305,8 +298,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	ratioBucketlist, err := parseBuckets(*ratioBuckets)
+	if err != nil {
+		logger.Error("Failed to parse ratio buckets", "err", err)
+		os.Exit(1)
+	}
+
 	labelNames := buildLabelNamesFromConfig()
-	pingResponseSeconds = initMetrics(labelNames, bucketlist, *factor)
+	pingResponseSeconds = initMetrics(labelNames, bucketlist, ratioBucketlist,  *factor)
 	prometheus.MustRegister(pingResponseSeconds)
 
 	err = smokePingers.prepare(hosts, interval, privileged, sizeBytes, tosField)
@@ -352,7 +351,7 @@ func main() {
 			// Re-init metrics and collector with possibly updated label keys
 			newLabelNames := buildLabelNamesFromConfig()
 			prometheus.Unregister(pingResponseSeconds)
-			pingResponseSeconds = initMetrics(newLabelNames, bucketlist, *factor)
+			pingResponseSeconds = initMetrics(newLabelNames, bucketlist, ratioBucketlist, *factor)
 			prometheus.MustRegister(pingResponseSeconds)
 
 			err = smokePingers.prepare(hosts, interval, privileged, sizeBytes, tosField)

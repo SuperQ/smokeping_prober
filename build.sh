@@ -1,5 +1,5 @@
 #!/bin/bash
-VER=04
+VER=05
 
 #CGO_ENABLED=0 go build -tags netgo -a -v  -o ./.build/linux-amd64/
 CGO_ENABLED=0 go build -a -v -o ./.build/linux-amd64/
