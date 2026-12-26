@@ -34,22 +34,15 @@ var (
 	pingSendErrors         *prometheus.CounterVec
 )
 
-// initMetrics initializes (or re-initializes) the metric vectors with the provided label set.
-func initMetrics(labelNames []string, buckets []float64, factor float64) *prometheus.HistogramVec {
-	if pingResponseTTL != nil {
-		prometheus.Unregister(pingResponseTTL)
-	}
-	if pingResponseDuplicates != nil {
-		prometheus.Unregister(pingResponseDuplicates)
-	}
-	if pingRecvErrors != nil {
-		prometheus.Unregister(pingRecvErrors)
-	}
-	if pingSendErrors != nil {
-		prometheus.Unregister(pingSendErrors)
-	}
+// initMetrics creates the metric vectors with the provided label set and registers them in reg.
+//
+// A registry never accepts a metric name again with other label names, not even
+// after it was unregistered. The label names depend on the config, so every
+// (re)load of the config needs a new registry.
+func initMetrics(reg prometheus.Registerer, labelNames []string, buckets []float64, factor float64) *prometheus.HistogramVec {
+	factory := promauto.With(reg)
 
-	pingResponseTTL = promauto.NewGaugeVec(
+	pingResponseTTL = factory.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "response_ttl",
@@ -57,7 +50,7 @@ func initMetrics(labelNames []string, buckets []float64, factor float64) *promet
 		},
 		labelNames,
 	)
-	pingResponseDuplicates = promauto.NewCounterVec(
+	pingResponseDuplicates = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "response_duplicates_total",
@@ -65,14 +58,14 @@ func initMetrics(labelNames []string, buckets []float64, factor float64) *promet
 		},
 		labelNames,
 	)
-	pingRecvErrors = promauto.NewCounter(
+	pingRecvErrors = factory.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "receive_errors_total",
 			Help:      "The number of errors when Pinger attempts to receive packets.",
 		},
 	)
-	pingSendErrors = promauto.NewCounterVec(
+	pingSendErrors = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "send_errors_total",
@@ -81,7 +74,7 @@ func initMetrics(labelNames []string, buckets []float64, factor float64) *promet
 		labelNames,
 	)
 
-	return prometheus.NewHistogramVec(
+	return factory.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace:                   namespace,
 			Name:                        "response_duration_seconds",
@@ -149,6 +142,12 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 	pingResponseSeconds.Reset()
 	pingResponseTTL.Reset()
 	pingSendErrors.Reset()
+
+	// The handlers below must keep using the metrics they were created with, a
+	// reload replaces the global ones while the old pingers are still running.
+	responseTTL, responseDuplicates := pingResponseTTL, pingResponseDuplicates
+	recvErrors, sendErrors := pingRecvErrors, pingSendErrors
+
 	for _, pr := range probes {
 		// Init all metrics to 0s.
 		vals := s.buildLabelValues(&pr, "")
@@ -163,13 +162,13 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 		p.pinger.OnRecv = func(pkt *probing.Packet) {
 			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
 			pingResponseSeconds.WithLabelValues(vals...).Observe(pkt.Rtt.Seconds())
-			pingResponseTTL.WithLabelValues(vals...).Set(float64(pkt.TTL))
+			responseTTL.WithLabelValues(vals...).Set(float64(pkt.TTL))
 			logger.Debug("Echo reply", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL)
 		}
 		p.pinger.OnDuplicateRecv = func(pkt *probing.Packet) {
 			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
-			pingResponseDuplicates.WithLabelValues(vals...).Inc()
+			responseDuplicates.WithLabelValues(vals...).Inc()
 			logger.Debug("Echo reply (DUP!)", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL)
 		}
@@ -186,13 +185,13 @@ func (s *SmokepingCollector) updateProbes(probes []probe, pingResponseSeconds pr
 					return
 				}
 			}
-			pingRecvErrors.Inc()
+			recvErrors.Inc()
 			// TODO: @tjhop -- should this be logged at error level?
 			logger.Debug("Error receiving packet", "error", err)
 		}
 		p.pinger.OnSendError = func(pkt *probing.Packet, err error) {
 			vals := s.buildLabelValues(&p, pkt.IPAddr.String())
-			pingSendErrors.WithLabelValues(vals...).Inc()
+			sendErrors.WithLabelValues(vals...).Inc()
 			logger.Debug("Error sending packet", "ip_addr", pkt.IPAddr,
 				"bytes_received", pkt.Nbytes, "icmp_seq", pkt.Seq, "rtt", pkt.Rtt, "ttl", pkt.TTL, "error", err)
 		}

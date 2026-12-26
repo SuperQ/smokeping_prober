@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -280,6 +281,8 @@ func main() {
 	var smokePingers smokePingers
 	var smokepingCollector *SmokepingCollector
 	var pingResponseSeconds *prometheus.HistogramVec
+	// Metrics of the running pingers, replaced by every successful reload.
+	var probeRegistry atomic.Pointer[prometheus.Registry]
 
 	promslogConfig := &promslog.Config{}
 	flag.AddFlags(kingpin.CommandLine, promslogConfig)
@@ -312,8 +315,8 @@ func main() {
 	}
 
 	labelNames := buildLabelNamesFromConfig()
-	pingResponseSeconds = initMetrics(labelNames, bucketlist, *factor)
-	prometheus.MustRegister(pingResponseSeconds)
+	registry := prometheus.NewRegistry()
+	pingResponseSeconds = initMetrics(registry, labelNames, bucketlist, *factor)
 
 	err = smokePingers.prepare(hosts, interval, privileged, sizeBytes, tosField)
 	if err != nil {
@@ -328,7 +331,8 @@ func main() {
 
 	smokePingers.start()
 	smokepingCollector = NewSmokepingCollector(smokePingers.started, labelNames, *pingResponseSeconds)
-	prometheus.MustRegister(smokepingCollector)
+	registry.MustRegister(smokepingCollector)
+	probeRegistry.Store(registry)
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -355,12 +359,6 @@ func main() {
 				continue
 			}
 
-			// Re-init metrics and collector with possibly updated label keys
-			newLabelNames := buildLabelNamesFromConfig()
-			prometheus.Unregister(pingResponseSeconds)
-			pingResponseSeconds = initMetrics(newLabelNames, bucketlist, *factor)
-			prometheus.MustRegister(pingResponseSeconds)
-
 			err = smokePingers.prepare(hosts, interval, privileged, sizeBytes, tosField)
 			if err != nil {
 				logger.Error("Unable to create ping from config", "err", err)
@@ -373,19 +371,28 @@ func main() {
 				continue
 			}
 
+			// The new config is valid. Re-init metrics and collector with possibly updated label keys.
+			newLabelNames := buildLabelNamesFromConfig()
+			newRegistry := prometheus.NewRegistry()
+			pingResponseSeconds = initMetrics(newRegistry, newLabelNames, bucketlist, *factor)
+
 			smokePingers.start()
 
-			// Recreate collector to reflect any label set changes
-			prometheus.Unregister(smokepingCollector)
 			smokepingCollector = NewSmokepingCollector(smokePingers.started, newLabelNames, *pingResponseSeconds)
-			prometheus.MustRegister(smokepingCollector)
+			newRegistry.MustRegister(smokepingCollector)
+			probeRegistry.Store(newRegistry)
 
 			logger.Info("Reloaded config file")
 			successCallback()
 		}
 	}()
 
-	http.Handle(*metricsPath, promhttp.Handler())
+	http.Handle(*metricsPath, promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gatherers := prometheus.Gatherers{prometheus.DefaultGatherer, probeRegistry.Load()}
+			promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{}).ServeHTTP(w, r)
+		}),
+	))
 	http.HandleFunc("/-/healthy", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("Healthy"))
